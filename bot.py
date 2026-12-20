@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -756,15 +757,26 @@ def hidden_links(m):
 _ocr = threading.Semaphore(2)
 
 
-def read_picture(data):
-    """Текст с картинки: встроенное распознавание Windows, без интернета. Файл сразу удаляется."""
-    if os.name != 'nt':
+def _read_picture_tesseract(path):
+    executable = shutil.which('tesseract')
+    if not executable:
         return ''
+    p = subprocess.run([executable, path, 'stdout', '-l', 'rus+eng', '--psm', '6'],
+                       capture_output=True, timeout=45)
+    if p.returncode:
+        return ''
+    return p.stdout.decode('utf-8', 'replace').strip()
+
+
+def read_picture(data):
+    """Read image text locally with Windows OCR or Tesseract; always remove the temporary image."""
     fd, path = tempfile.mkstemp(suffix='.img')
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
         with _ocr:
+            if os.name != 'nt':
+                return _read_picture_tesseract(path)
             p = subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', os.path.join(HERE, 'ocr.ps1'),
                                 '-Path', path, '-Lang', 'ru,en-US'], capture_output=True, timeout=45,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
