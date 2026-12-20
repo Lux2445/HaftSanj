@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Ҳушёр: Telegram-бот, который проверяет предложения о работе за границей.
+"""ҲафтСанҷ: Telegram-бот, который проверяет предложения о работе за границей.
 
 Запуск: start.bat или  python bot.py
 Нужен только Python 3.10+, ничего устанавливать не надо.
@@ -20,6 +20,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, urlsplit
 
+import ai
 import links
 import rules
 import texts as X
@@ -104,19 +105,15 @@ def menu(lang):
             'resize_keyboard': True, 'is_persistent': True, 'input_field_placeholder': t['ph']}
 
 
-def wa(text):
-    return 'https://wa.me/' + X.PHONE.lstrip('+') + '?text=' + quote(text)
-
-
 def human(lang, *extra):
     t = X.L[lang]
-    return {'inline_keyboard': [[cb(t['b_call'], 'call')], [url(t['b_wa'], wa(t['wa_text']))], *extra]}
+    return {'inline_keyboard': [[cb(t['b_call'], 'call')], [url(t['b_tg'], X.TG)], *extra]}
 
 
 MENU = {}
 for _l in X.L:
     for _k in ('m_check', 'm_agency', 'm_learn', 'm_help', 'lang_other'):
-        MENU[X.L[_l][_k]] = _k
+        MENU[X.L[_l][_k]] = (_k, _l)  # надпись на кнопке говорит и о языке человека
 assert len(MENU) == 10
 
 TOPIC = [  # слова вопроса -> карточка
@@ -130,6 +127,24 @@ TOPIC = [  # слова вопроса -> карточка
 ]
 
 
+# ---------- язык ----------
+PICK = {'inline_keyboard': [[cb('Тоҷикӣ', 'lang:tj'), cb('Русский', 'lang:ru')]]}
+_tj_word = re.compile(r'(?<!\w)(?:барои|маош\w*|аст|[хҳ]аст|лозим|нест|салом|шумо\w*|корфармо\w*|шартнома\w*|мехо[хҳ]\w+|мекун\w+|меди[хҳ]\w+|дар|ва|аз|ба|бо|ман)(?!\w)')
+
+
+def looks_tj(text):
+    """Похоже ли на таджикский: буквы ӣ ӯ ҷ ҳ қ ғ или обычные слова без них. Узбекский (ў) сюда не относим."""
+    s = text.lower()
+    words = re.findall(r'[^\W\d_]+', s)
+    special = sum(bool(re.search('[ӣӯҷҳқғ]', x)) for x in words)
+    return 'ў' not in s and (special >= 2 or special and len(words) < 12 or len(set(_tj_word.findall(s))) >= 3)
+
+
+def commands(lang, with_ai):
+    t = X.L[lang]
+    return [{'command': a, 'description': b} for a, b in t['cmd'] + [('ai', t['ai_cmd'])] * with_ai]
+
+
 COS = rules.rx(r'\bcos\b|сертификат|спонсор')
 
 
@@ -139,18 +154,22 @@ class Chat:
         self.lang = None
         self.mode = ''
         self.ids = deque(maxlen=400)   # номера сообщений для /delete
+        self.todo = []                 # сообщения, которые ждут выбора языка
         self.quiz = []
         self.rep = []
         self.last = None               # последний результат без текста объявления
         self.hits = deque(maxlen=20)
+        self.no_ai = False             # человек выключил ИИ
+        self.ai_hits = deque(maxlen=20)
         self.queue = deque()
         self.busy = False
         self.seen = time.time()
 
 
 class Bot:
-    def __init__(self, api):
+    def __init__(self, api, helper=None):
         self.api = api
+        self.ai = helper               # None: ключа Gemini нет, работаем по правилам
         self.chats = {}
         self.lock = threading.Lock()
         self.pool = ThreadPoolExecutor(16)
@@ -215,31 +234,78 @@ class Bot:
             for k in [k for k, c in self.chats.items() if not c.busy and time.time() - c.seen > KEEP]:
                 del self.chats[k]
 
+    # --- язык человека ---
+    def remember(self, cid, lang):
+        """Выбранный язык хранит сам Telegram: это язык меню команд в чате человека.
+        Поэтому он не пропадает после перезапуска бота и на другом компьютере. На диск ничего не пишем."""
+        self.chats[cid].lang = lang
+        try:
+            self.api('setMyCommands', commands=commands(lang, bool(self.ai)), scope={'type': 'chat', 'chat_id': cid})
+        except ApiError as e:
+            print('  язык не сохранился в Telegram:', e)
+
+    def recall(self, cid):
+        """После перезапуска узнаём у Telegram, какой язык человек выбрал раньше."""
+        c = self.chats[cid]
+        if c.lang is None:
+            try:
+                have = [x.get('description') for x in self.api('getMyCommands', scope={'type': 'chat', 'chat_id': cid}) or []]
+            except ApiError:
+                have = []
+            c.lang = next((lang for lang in X.L if X.L[lang]['cmd'][0][1] in have), None)
+            if c.lang and len(have) != len(commands(c.lang, bool(self.ai))):
+                self.remember(cid, c.lang)  # ИИ с тех пор включили или убрали
+        return c.lang
+
+    def forget_langs(self):
+        """Бот запущен в двух местах: язык могли сменить там, поэтому спросим у Telegram заново."""
+        with self.lock:
+            for c in self.chats.values():
+                if not c.busy:
+                    c.lang = None
+
     # --- входящее сообщение ---
     def on_message(self, cid, m):
         c = self.chats[cid]
         c.ids.append((time.time(), m['message_id']))
         text = (m.get('text') or m.get('caption') or '').strip()
         cmd = text.split('@')[0].split()[0].lower() if text.startswith('/') else ''
-        if c.lang is None and not cmd:
-            c.lang = 'tj' if re.search('[ғӣқӯҳҷ]', text.lower()) else 'ru'
-            fresh = True
-        else:
-            fresh = False
+        act, label = MENU.get(text, (None, None))
+        self.recall(cid)
+        if label and label != c.lang:
+            self.remember(cid, label)
         if cmd in ('/start', '/lang') or cmd and c.lang is None:
-            c.mode = ''
-            self.send(cid, X.CHOOSE, {'inline_keyboard': [[cb('Тоҷикӣ', 'lang:tj'), cb('Русский', 'lang:ru')]]})
+            c.mode, c.todo = '', []
+            self.send(cid, X.CHOOSE, PICK)
             return 'start'
         if cmd == '/help':
             return self.show_help(cid)
         if cmd == '/delete':
             return self.delete(cid)
-        if fresh:
-            self.send(cid, X.L[c.lang]['hello'], menu(c.lang))
-        act = MENU.get(text)
+        if cmd == '/ai' and self.ai:
+            self.send(cid, *self.ai_info(c))
+            return 'про ИИ'
         if act:
             return self.on_menu(cid, act)
+        if c.lang is None:
+            if rules.danger_kind(text):    # беда: отвечаем сразу, язык уточним потом
+                c.lang = 'tj' if looks_tj(text) else 'ru'
+                try:
+                    return self.on_text(cid, m, text)
+                finally:
+                    c.lang = None
+                    self.send(cid, X.CHOOSE, PICK)
+            if looks_tj(text):
+                self.remember(cid, 'tj')
+                self.send(cid, self.hello('tj'), menu('tj'))
+            else:                          # русское объявление мог прислать и таджикоязычный человек: не гадаем, а спрашиваем
+                c.todo = (c.todo + [(m, text)])[-3:]
+                self.send(cid, X.CHOOSE_FIRST, PICK)
+                return 'выбор языка'
+        return self.on_text(cid, m, text)
 
+    def on_text(self, cid, m, text):
+        c = self.chats[cid]
         shot = None
         if m.get('photo'):
             shot = m['photo'][-1]['file_id']
@@ -278,39 +344,71 @@ class Bot:
         """Меняет язык и повторяет последний результат на новом языке."""
         c = self.chats[cid]
         first = c.lang is None
-        c.lang = lang
+        self.remember(cid, lang)
         t = X.L[lang]
         if first or not c.last:
-            self.send(cid, t['hello'] if first else t['lang_set'] + '\n' + t['menu'], menu(lang))
+            self.send(cid, self.hello(lang) if first else t['lang_set'] + '\n' + t['menu'], menu(lang))
         else:
             self.send(cid, t['lang_set'], menu(lang))
             self.send(cid, *result(lang, c.last))
+        todo, c.todo = c.todo, []
+        for m, text in todo:               # проверяем то, что прислали до выбора языка
+            self.on_text(cid, m, text)
+
+    def hello(self, lang):
+        return X.L[lang]['hello'] + ('\n\n' + X.L[lang]['ai_hello'] if self.ai else '')
+
+    def ai_info(self, c):
+        t, on = X.L[c.lang], not c.no_ai
+        return t['ai_about'].format(t['ai_state'][on]), {'inline_keyboard': [[cb(t['b_ai'][on], 'ai:off' if on else 'ai:on')]]}
+
+    def ask_ai(self, cid, wait, text, page=''):
+        """Зовём ИИ, когда правил не хватило. Возвращает (разбор, номер сообщения «подождите»).
+        Разбор: None – не звали, 'off' – звали, но не ответил."""
+        c, now = self.chats[cid], time.time()
+        if not self.ai or c.no_ai or len(re.findall(r'[^\W\d_]', text + page)) < 12:
+            return None, wait
+        if not self.ai.ready() or len(c.ai_hits) == c.ai_hits.maxlen and now - c.ai_hits[0] < 3600:
+            return 'off', wait
+        c.ai_hits.append(now)
+        if wait:
+            self.edit(cid, wait, X.L[c.lang]['ai_wait'])
+        else:
+            wait = self.send(cid, X.L[c.lang]['ai_wait'])
+        self.api('sendChatAction', chat_id=cid, action='typing')
+        return self.ai.look(text, page) or 'off', wait
+
+    def urgent(self, cid, wait, kind):
+        t = X.L[self.chats[cid].lang]
+        self.say(cid, wait, t['crisis' if kind == 'danger' else 'paid'],
+                 human(self.chats[cid].lang, [cb(t['b_abroad'], 'abroad')], [cb(t['b_report'], 'rep')]))
+        return 'опасность' if kind == 'danger' else 'уже заплачено'
 
     def topics(self, lang):
         return {'inline_keyboard': [[cb(v[0], 'card:' + k)] for k, v in X.CARDS[lang].items()]}
 
-    def show_help(self, cid):
+    def show_help(self, cid, wait=None):
         lang = self.chats[cid].lang
         t = X.L[lang]
-        self.send(cid, t['help'], human(lang, [cb(t['b_abroad'], 'abroad')], [cb(t['b_report'], 'rep')]))
+        self.say(cid, wait, t['help'], human(lang, [cb(t['b_abroad'], 'abroad')], [cb(t['b_report'], 'rep')]))
         return 'помощь'
 
     def delete(self, cid):
         c = self.chats[cid]
         ids = [i for ts, i in c.ids if time.time() - ts < KEEP]
-        lang, queue = c.lang or 'ru', c.queue
+        lang, queue, no_ai = c.lang or 'ru', c.queue, c.no_ai
         for i in range(0, len(ids), 100):
             try:
                 self.api('deleteMessages', chat_id=cid, message_ids=ids[i:i + 100])
             except ApiError:
                 pass
         c.__init__()
-        c.lang, c.queue, c.busy = lang, queue, True
+        c.lang, c.queue, c.busy, c.no_ai = lang, queue, True, no_ai
         self.send(cid, X.L[lang]['deleted'], menu(lang))
         return 'удаление'
 
     # --- проверка ---
-    def check(self, cid, text, shot=None, hidden=(), trick=False):
+    def check(self, cid, text, shot=None, hidden=(), trick=False, example=False):
         c = self.chats[cid]
         t = X.L[c.lang]
         wait = None
@@ -337,18 +435,21 @@ class Bot:
         safe, masked = rules.mask(links.URL.sub('…', text))
         kind, flags = rules.classify(safe) if words else ('link', [])
         if kind in ('danger', 'paid'):
-            self.say(cid, wait, t['crisis' if kind == 'danger' else 'paid'],
-                     human(c.lang, [cb(t['b_abroad'], 'abroad')], [cb(t['b_report'], 'rep')]))
-            return 'опасность' if kind == 'danger' else 'уже заплачено'
+            return self.urgent(cid, wait, kind)
+        a = None  # разбор от ИИ
         if not found:
             if kind == 'hello':
                 self.say(cid, wait, t['menu'], None)
                 return 'привет'
             if kind == 'question':
-                return self.question(cid, text)
-            if kind == 'unclear':
-                self.say(cid, wait, t['unclear'], {'inline_keyboard': [[cb(s, f'ex:{i}')] for i, s in enumerate(t['ex'])]})
-                return 'непонятно'
+                k = next((k for k, r in TOPIC if r.search(rules.fold(text))), None)
+                if k:
+                    return self.card(cid, k, wait)
+            if kind in ('question', 'unclear'):
+                a, wait = self.ask_ai(cid, wait, safe)
+                got = a if isinstance(a, dict) else {'kind': kind, 'card': None}
+                if got['kind'] != 'ad':
+                    return self.not_ad(cid, wait, got, kind)
 
         res = {'flags': list(flags), 'links': [], 'masked': masked, 'many': len(found) > 2, 'ad': bool(words),
                'cos': bool(COS.search(rules.fold(safe))), 'seen': None}
@@ -369,9 +470,22 @@ class Bot:
                         res['flags'].append(f)
             if any(not r.get('bad') and not {'chat', 'free'} & {f[0] for f in r['flags']} for r in res['links']):
                 res['flags'] = [f for f in res['flags'] if f[0] != 'msg']  # сайт всё-таки указан
+        page = '\n'.join(r.pop('text', '') for r in res['links'] if not r.get('demo'))
+        if not example and (a or verdict(res) == 'grey'):  # правила ничего не нашли или не поняли текст
+            if a is None:
+                a, wait = self.ask_ai(cid, wait, safe if words else '', page)
+            if isinstance(a, dict) and not found and a['kind'] in ('danger', 'paid'):
+                return self.urgent(cid, wait, a['kind'])
+            if isinstance(a, dict) and not found and a['card']:
+                return self.card(cid, a['card'], wait, t['ai_card'])
+            if isinstance(a, dict):
+                have = [f[0] for f in res['flags']]
+                a['flags'] = [f for f in a['flags'] if f[0] not in have]
+                res['flags'] += a['flags']
+            res['ai'] = a if a == 'off' or a and (a['flags'] or not have) else None
         c.last = res
         self.say(cid, wait, *result(c.lang, res))
-        return 'проверка: ' + verdict(res)
+        return 'проверка: ' + verdict(res) + ('' if not res.get('ai') else ', ИИ не ответил' if a == 'off' else ', помог ИИ')
 
     def pool_links(self, urls):
         out = [None] * len(urls)
@@ -406,28 +520,33 @@ class Bot:
                   {'inline_keyboard': [[cb(t['b_quiz'], 'quiz')], [cb(t['b_call'], 'call')]]})
         return 'фирма: ' + st
 
-    def question(self, cid, text):
+    def not_ad(self, cid, wait, got, kind):
+        """Не объявление: беда, вопрос или непонятный текст."""
         lang = self.chats[cid].lang
-        f = rules.fold(text)
-        for k, r in TOPIC:
-            if r.search(f):
-                if k == 'help':
-                    return self.show_help(cid)
-                return self.card(cid, k)
-        self.send(cid, X.L[lang]['noans'], self.topics(lang))
-        return 'вопрос без ответа'
+        t = X.L[lang]
+        if got['kind'] in ('danger', 'paid'):
+            return self.urgent(cid, wait, got['kind'])
+        if got['card']:
+            return self.card(cid, got['card'], wait, t['ai_card'])
+        if 'question' in (kind, got['kind']):
+            self.say(cid, wait, t['noans'], self.topics(lang))
+            return 'вопрос без ответа'
+        self.say(cid, wait, t['unclear'], {'inline_keyboard': [[cb(s, f'ex:{i}')] for i, s in enumerate(t['ex'])]})
+        return 'непонятно'
 
-    def card(self, cid, k):
+    def card(self, cid, k, wait=None, head=''):
         lang = self.chats[cid].lang
+        if k == 'help':
+            return self.show_help(cid, wait)
         if k == 'abroad':
-            return self.abroad(cid)
-        self.send(cid, X.CARDS[lang][k][1], human(lang))
+            return self.abroad(cid, wait)
+        self.say(cid, wait, (head + '\n\n' if head else '') + X.CARDS[lang][k][1], human(lang))
         return 'карточка ' + k
 
-    def abroad(self, cid):
+    def abroad(self, cid, wait=None):
         lang = self.chats[cid].lang
         b = [cb(f'{x[1]} {x[2 if lang == "ru" else 3]}', 'c:' + x[0]) for x in X.COUNTRIES]
-        self.send(cid, X.L[lang]['abroad_q'], {'inline_keyboard': [b[i:i + 2] for i in range(0, len(b), 2)]})
+        self.say(cid, wait, X.L[lang]['abroad_q'], {'inline_keyboard': [b[i:i + 2] for i in range(0, len(b), 2)]})
         return 'страны'
 
     # --- кнопки под сообщениями ---
@@ -441,8 +560,8 @@ class Bot:
         if data.startswith('lang:'):
             self.set_lang(cid, 'tj' if data.endswith('tj') else 'ru')
             return 'язык'
-        if c.lang is None:  # программа перезапускалась
-            c.lang = 'tj' if re.search('[ғӣқӯҳҷ]', json.dumps(q['message'], ensure_ascii=False).lower()) else 'ru'
+        if not self.recall(cid):  # программа перезапускалась, а выбора в Telegram нет: смотрим на язык самого сообщения
+            self.remember(cid, 'tj' if re.search('[ғӣқӯҳҷ]', json.dumps(q['message'], ensure_ascii=False).lower()) else 'ru')
         t = X.L[c.lang]
         k, _, arg = data.partition(':')
         if k == 'call':
@@ -452,14 +571,17 @@ class Bot:
         elif k == 'ex' and arg in '012':
             ad = X.EXAMPLES[c.lang][int(arg)]
             self.send(cid, t['ex_note'] + '\n\n' + esc(ad))
-            return 'пример, ' + self.check(cid, ad)
+            return 'пример, ' + self.check(cid, ad, example=True)
+        elif k == 'ai' and self.ai:
+            c.no_ai = arg == 'off'
+            self.edit(cid, mid, *self.ai_info(c))
         elif k == 'src':
             s = X.SOURCES[c.lang]
             ids = [X.FLAGS[c.lang][f[0]][2] for f in (c.last or {}).get('flags', [])]
             keys = [x for x in ('iom', 'law', 'ukfarm', 'ukseason', 'ukjob') if x in ids] or ['iom']
             if (c.last or {}).get('links'):
                 keys.append('link')
-            self.send(cid, s['title'] + '\n\n' + '\n'.join('• ' + s[x] for x in keys) + '\n\n<i>' + s['note'] + '</i>')
+            self.send(cid, s['title'] + '\n\n' + '\n'.join('• ' + s[x] for x in keys) + '\n\n<i>' + s['note_ai' if self.ai else 'note'] + '</i>')
         elif k == 'card' and arg in X.CARDS[c.lang]:
             return self.card(cid, arg)
         elif k == 'abroad':
@@ -469,7 +591,7 @@ class Bot:
             if x:
                 i = c.lang != 'ru'
                 self.send(cid, t['abroad'].format(flag=x[1], name=x[2 + i], sos=x[4], emb=x[5 + i].replace('\n', '\n🏛 ')),
-                          {'inline_keyboard': [[url(t['b_wa'], wa(t['wa_text']))], [cb(t['b_abroad'].split(' ')[0] + ' ' + t['b_back'].split(' ', 1)[1], 'abroad')]]})
+                          {'inline_keyboard': [[url(t['b_tg'], X.TG)], [cb(t['b_abroad'].split(' ')[0] + ' ' + t['b_back'].split(' ', 1)[1], 'abroad')]]})
         elif k == 'quiz':
             c.mode, c.quiz = '', []
             self.send(cid, *self.quiz_q(c))
@@ -493,7 +615,7 @@ class Bot:
                 else:
                     txt = t['rep_text'].format(*(t['rep'][i][1][v] for i, v in enumerate(c.rep)))
                     self.edit(cid, mid, t['rep_done'].format(esc(txt)),
-                              {'inline_keyboard': [[url(t['b_send'], wa(txt))], [cb(t['b_call'], 'call')]]})
+                              {'inline_keyboard': [[url(t['b_send'], X.TG)], [cb(t['b_call'], 'call')]]})
                     c.rep = []
             else:
                 c.rep = []
@@ -545,10 +667,10 @@ def verdict(res):
 def share(lang, lv, plain):
     t = X.L[lang]
     text = t['share'].format(t['lv_plain'][lv], plain and plain[0].upper() + plain[1:] + '.').replace('\n\n', '\n')
-    return 'https://t.me/share/url?url=' + quote('https://wa.me/' + X.PHONE.lstrip('+'), safe='') + '&text=' + quote('\n' + text, safe='')
+    return 'https://t.me/share/url?url=' + quote(X.TG, safe='') + '&text=' + quote('\n' + text, safe='')
 
 
-ORDER = ['inj', 'fake', 'hide', 'pay', 'hold', 'uk_job', 'uk_season', 'doc', 'tour', 'visa', 'ctr', 'new', 'ip', 'uk_msg', 'card', 'good',
+ORDER = ['inj', 'fake', 'hide', 'pay', 'hold', 'uk_job', 'uk_season', 'doc', 'tour', 'visa', 'ctr', 'new', 'ip', 'uk_msg', 'ai', 'card', 'good',
          'msg', 'rush', 'chat', 'young', 'short', 'free', 'http']
 
 
@@ -586,9 +708,11 @@ def result(lang, res):
     top, rest = flags[:3], flags[3:]
     for i, (k, quote_) in enumerate(top, 1):
         head, why, _src = F[k]
+        if k == 'ai' and (res['ai']['why'] or {}).get(lang):
+            why = esc(res['ai']['why'][lang])
         s = f'{i}. <b>{head}</b>\n'
         if quote_ and k not in ('fake', 'chat', 'free', 'short', 'ip'):
-            s += f'<i>«{esc(quote_.split("|", 1)[-1])}»</i>\n'
+            s += f'<i>{t["from"]}«{esc(quote_.split("|", 1)[-1])}»</i>\n'
         s += why
         if k == 'pay' and (res['cos'] or COS.search(rules.fold(quote_))):
             s += ' ' + X.UK_FEE[lang]
@@ -596,6 +720,12 @@ def result(lang, res):
     if rest:
         names = [F[k][0] for k, _ in rest]
         out.append(t['more'].format('; '.join(n[0].lower() + n[1:] for n in names)))
+    a = res.get('ai')
+    if a:
+        out.append(t['ai_off'] if a == 'off' else t['ai_found'] if a['flags'] else t['ai_none'])
+        ask = [x[lang] for x in a['ask'] if x[lang]] if a != 'off' else []
+        if ask:
+            out.append(t['ai_ask'] + '\n' + '\n'.join('• ' + esc(x) for x in ask))
     if res['masked']:
         out.append(t['masked'].format(', '.join(t['mk'][m] for m in res['masked'])))
     out.append(t['after'])
@@ -670,12 +800,12 @@ def token():
     return t
 
 
-def setup(api):
+def setup(api, with_ai=False):
     """Описание и команды бота на двух языках."""
     for lang, code in (('ru', None), ('ru', 'ru'), ('tj', 'tg')):
         t = X.L[lang]
         try:
-            api('setMyCommands', commands=[{'command': a, 'description': b} for a, b in t['cmd']], language_code=code)
+            api('setMyCommands', commands=commands(lang, with_ai), language_code=code)
             api('setMyDescription', description=t['about'], language_code=code)
             api('setMyShortDescription', short_description=t['short'], language_code=code)
         except ApiError:
@@ -711,9 +841,15 @@ def main():
     except OSError:
         print('Нет связи с Telegram. Проверьте интернет и запустите снова.')
         return 3
-    setup(api)
+    k = ai.key()
+    helper = ai.Gemini(k) if k else None
+    setup(api, bool(helper))
+    if helper:
+        threading.Thread(target=lambda: print(helper.check()), daemon=True).start()
+    else:
+        print('ИИ выключен: в файле ai_key.txt нет ключа Gemini. Бот работает по правилам.')
     threading.Thread(target=links.company, args=('warm up',), daemon=True).start()
-    bot = Bot(api)
+    bot = Bot(api, helper)
     print(f'Бот работает: https://t.me/{me["username"]}\nНе закрывайте это окно. Остановить: Ctrl+C\n')
     off, pause, swept = None, 1, time.time()
     while True:
@@ -728,6 +864,7 @@ def main():
         except ApiError as e:
             if e.code == 409:
                 print('Этот бот уже запущен в другом окне или на другом компьютере. Закройте лишний.')
+                bot.forget_langs()
             elif e.code == 401:
                 print('Ключ больше не действует. Возьмите новый у @BotFather.')
                 return 2

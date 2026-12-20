@@ -322,6 +322,7 @@ def check(url):
         text = to_text(page)
         facts['read'] = len(text) > 200 or res['demo']
         if not off:
+            res['text'] = text[:3000]  # пригодится ИИ, если правила ничего не найдут
             for k, quote in rules.flags_of(text, page=True):
                 add(k, quote)
     return res
