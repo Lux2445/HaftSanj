@@ -3,7 +3,7 @@
 
 Что ИИ может: выбрать признаки из нашего списка и показать место в тексте, подобрать карточку к вопросу.
 Чего не может: сказать «безопасно», снизить тревогу, добавить признак без цитаты. Цитату бот сверяет с текстом.
-Ключ лежит в файле ai_key.txt рядом с этим файлом. Нет ключа или связи: бот работает по правилам.
+Ключ берётся из HUSHYOR_AI_KEY в окружении или из локального .env.
 """
 import http.client
 import json
@@ -13,14 +13,13 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+import config
 import links
 import rules
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 API = os.environ.get('HUSHYOR_AI', 'https://generativelanguage.googleapis.com')
 MODELS = ('gemini-helium', 'gemini-3.8-flash')  # вторая нужна, если первая занята
 TIMEOUT = 12
-KEY_HELP = 'Вставьте ключ Gemini на следующую строку, сохраните и закройте этот файл:\n\n'
 
 SIGNS = {  # коды те же, что в rules.py: тексты для людей берутся из texts.py
     'pay': 'просят у работника деньги до начала работы: за визу, документы, билет, место, страховку, обучение, «возвратный» залог',
@@ -94,17 +93,8 @@ _tail = re.compile(r'https?:|www\.|@\w|\d[\d\s()+-]{5,}\d')
 
 
 def key():
-    """Ключ из переменной HUSHYOR_AI_KEY или из ai_key.txt. Нет файла: создаём пустой с подсказкой."""
-    k = os.environ.get('HUSHYOR_AI_KEY', '')
-    p = os.path.join(HERE, 'ai_key.txt')
-    if not k and os.path.exists(p):
-        with open(p, encoding='utf-8-sig', errors='replace') as f:
-            m = re.search(r'(?<![\w.-])[A-Za-z0-9_.-]{30,}(?![\w.-])', f.read())
-            k = m.group() if m else ''
-    elif not k:
-        with open(p, 'w', encoding='utf-8') as f:
-            f.write(KEY_HELP)
-    return k
+    """Return the optional Gemini API key from the environment."""
+    return os.environ.get('HUSHYOR_AI_KEY', '').strip()
 
 
 def hide(text):
@@ -241,5 +231,5 @@ class Gemini:
             return 'ИИ Gemini подключён: помогает, когда правил не хватает.'
         st = getattr(self, 'why', None)
         if st and (st.status in (401, 403) or st.status == 400 and 'key' in st.code.lower()):
-            return 'Gemini не принял ключ. Проверьте ai_key.txt. Новый ключ начинает работать через минуту. Пока бот отвечает по правилам.'
+            return 'Gemini не принял ключ. Проверьте HUSHYOR_AI_KEY в .env или переменных окружения. Новый ключ начинает работать через минуту. Пока бот отвечает по правилам.'
         return f'Gemini сейчас не отвечает ({st}). Бот отвечает по правилам и попробует снова.'

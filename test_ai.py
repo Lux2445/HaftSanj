@@ -45,7 +45,7 @@ def main():
     sys.stdout.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
     k = ai.key()
     if not k:
-        print('В файле ai_key.txt нет ключа Gemini. Вставьте ключ, сохраните файл и запустите снова.')
+        print('HUSHYOR_AI_KEY не задан. Добавьте ключ Gemini в .env или переменные окружения.')
         return 2
     gem = ai.Gemini(k)
     print(gem.check() + '\n')

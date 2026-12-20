@@ -3,7 +3,7 @@
 
 Запуск: start.bat или  python bot.py
 Нужен только Python 3.10+, ничего устанавливать не надо.
-Ключ бота от @BotFather лежит в файле token.txt рядом с этим файлом.
+Токен задаётся через HUSHYOR_TOKEN в окружении или локальном .env.
 Переписка никуда не записывается: состояние живёт в памяти, пока программа работает.
 """
 import html
@@ -20,6 +20,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, urlsplit
 
+import config
 import ai
 import links
 import rules
@@ -791,13 +792,7 @@ def _where(e):
 
 # ---------- запуск ----------
 def token():
-    t = os.environ.get('HUSHYOR_TOKEN', '')
-    p = os.path.join(HERE, 'token.txt')
-    if not t and os.path.exists(p):
-        with open(p, encoding='utf-8-sig') as f:
-            m = re.search(r'\d{6,}:[\w-]{30,}', f.read())
-            t = m.group() if m else ''
-    return t
+    return os.environ.get('HUSHYOR_TOKEN', '').strip()
 
 
 def setup(api, with_ai=False):
@@ -820,23 +815,14 @@ def main():
             pass
     tk = token()
     if not tk:
-        p = os.path.join(HERE, 'token.txt')
-        if not os.path.exists(p):
-            with open(p, 'w', encoding='utf-8') as f:
-                f.write('Вставьте ключ от @BotFather на следующую строку, сохраните и закройте этот файл:\n\n')
-        if os.name == 'nt' and sys.stdin and sys.stdin.isatty():
-            print('Открываю token.txt. Вставьте ключ от @BotFather, сохраните файл и закройте Блокнот.')
-            subprocess.run(['notepad', p])
-            tk = token()
-        if not tk:
-            print('Нет ключа бота. Вставьте ключ от @BotFather в файл token.txt и запустите снова.')
-            return 2
+        print('Нет токена бота. Добавьте HUSHYOR_TOKEN в .env или переменные окружения.')
+        return 2
     api = Api(tk)
     try:
         me = api('getMe')
         api('deleteWebhook')
     except ApiError as e:
-        print('Telegram не принял ключ. Проверьте token.txt.' if e.code in (401, 404) else f'Ошибка Telegram: {e}')
+        print('Telegram не принял токен. Проверьте HUSHYOR_TOKEN в .env или переменных окружения.' if e.code in (401, 404) else f'Ошибка Telegram: {e}')
         return 2
     except OSError:
         print('Нет связи с Telegram. Проверьте интернет и запустите снова.')
@@ -847,7 +833,7 @@ def main():
     if helper:
         threading.Thread(target=lambda: print(helper.check()), daemon=True).start()
     else:
-        print('ИИ выключен: в файле ai_key.txt нет ключа Gemini. Бот работает по правилам.')
+        print('ИИ выключен: HUSHYOR_AI_KEY не задан. Бот работает по правилам.')
     threading.Thread(target=links.company, args=('warm up',), daemon=True).start()
     bot = Bot(api, helper)
     print(f'Бот работает: https://t.me/{me["username"]}\nНе закрывайте это окно. Остановить: Ctrl+C\n')
